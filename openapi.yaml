@@ -1,0 +1,282 @@
+openapi: "3.1.0"
+info:
+  title: Stripe Runtime API
+  description: |
+    Runtime API of the Stripe extension. It serves the webhook ingress `POST /stripe`, which records Stripe deliveries in
+    the project's own tables, `GET /sync/status` to the Console page, and three operator routes that each make one Stripe
+    call through the platform's credential egress on the `stripe-api` role: create a customer, create a payment intent and
+    cancel a subscription. The credential is a restricted key (`rk_`) bound to the install in the Console and added by the
+    platform; the extension holds none. There is no Connect.
+
+    The gateway verifies the `Stripe-Signature` header (`stripe-v1`) before the extension sees a delivery. A delivery whose
+    event type is not in the install's Recorded event types setting is acknowledged and counted, and nothing is stored for it.
+
+    The operator routes need the project role PROJECT_ADMIN. Each builds the Stripe request only from the fields listed here
+    and answers ids, status, amount, currency, livemode and times only. Every request carries a pinned `Stripe-Version`. A
+    request body never changes an install setting. Every POST needs an `idempotency_key` (16 to 64 characters of letters,
+    digits, dot, underscore, colon or hyphen) that the caller chooses and repeats unchanged to retry; it is sent to Stripe as
+    the `Idempotency-Key` header. The payment-intent and cancel routes are refused until the install turns on Payment calls.
+    A payment intent is never confirmed: `confirm`, `payment_method` and `off_session` are refused. Errors have the form
+    `{ "error": { "code", "message", "context" } }`. After a 5xx, a transport failure or an unreadable answer the call may have
+    taken effect (`context.outcome` is `unknown`); repeat a POST with the same `idempotency_key`.
+  version: "1.5.3"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/stripe/v1"
+    description: Stripe runtime API (project-scoped, v2.5.68 URL grammar)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The deployment's API host, filled from deployment config by the Console and CLI
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: webhook
+    description: Inbound webhook ingress (signature verified by the gateway)
+  - name: sync
+    description: Console status
+  - name: customers
+    description: Customers
+  - name: payments
+    description: Payment intents and subscription cancel
+
+paths:
+
+  /stripe:
+    post:
+      operationId: webhook_receive
+      x-k9o-method: "webhooks.receive"
+      summary: Inbound Stripe webhook receiver
+      description: |
+        Receives Stripe webhook events and records them in the project's own
+        tables. The platform gateway verifies the signature
+        (`webhook_ingress[signature_scheme=stripe-v1]`) before delivery;
+        events that fail verification never reach the extension. A repeated
+        event id is acknowledged and changes nothing. An event type that is not
+        in the Recorded event types setting is acknowledged and counted.
+      tags: [webhook]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: |
+                Raw Stripe webhook payload (vendor-specific shape; refer to
+                Stripe webhook docs for canonical shapes per event type).
+              additionalProperties: true
+      responses:
+        "200":
+          description: Event processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  event_id: { type: string }
+                  processed: { type: boolean }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /sync/status:
+    get:
+      operationId: sync_status_get
+      x-k9o-method: "sync.status"
+      summary: Get the sync state of one Stripe account
+      description: Reads the project's own tables; makes no Stripe call. Never returns keys or tokens.
+      tags: [sync]
+      parameters:
+        - name: accountId
+          in: query
+          required: false
+          description: The Stripe account id (acct_*). When absent, the platform's own account, kept under the key `direct`.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Sync state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncState" }
+        "404":
+          description: No such Stripe account recorded
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /customers:
+    post:
+      operationId: customers_create
+      x-k9o-method: "customers.create"
+      summary: Create a customer
+      description: |
+        One Stripe call, `POST /v1/customers`. The body is built only from the fields below. The answer carries no email,
+        name or metadata.
+      tags: [customers]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idempotency_key]
+              properties:
+                idempotency_key: { $ref: "#/components/schemas/IdempotencyKey" }
+                email: { type: string, maxLength: 254, description: One plain address. }
+                name: { type: string, minLength: 1, maxLength: 256 }
+                metadata:
+                  type: object
+                  maxProperties: 10
+                  description: At most 10 keys of 1 to 40 letters, digits, underscore, hyphen or dot (not leading, no two dots); values at most 500 characters; at most 4 KB in all.
+                  additionalProperties: { type: string, maxLength: 500 }
+      responses:
+        "201":
+          description: Customer created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, pattern: "^cus_[A-Za-z0-9]{8,64}$" }
+                  livemode: { type: boolean }
+                  created_at: { type: string, format: date-time }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /payment-intents:
+    post:
+      operationId: payment_intents_create
+      x-k9o-method: "paymentIntents.create"
+      summary: Create an unconfirmed payment intent
+      description: |
+        One Stripe call, `POST /v1/payment_intents`, with `automatic_payment_methods[enabled]=true`. The intent is never
+        confirmed and no payment method is attached, so creating it charges no one; the customer's own client confirms it.
+        `confirm`, `payment_method` and `off_session` in the body are refused (400). Refused with 403 K9O_FEATURE_DISABLED
+        until the install turns on Payment calls. The answer never carries a client secret.
+      tags: [payments]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount, currency, idempotency_key]
+              properties:
+                idempotency_key: { $ref: "#/components/schemas/IdempotencyKey" }
+                amount: { type: integer, minimum: 1, maximum: 99999999, description: Minor units, at most the install's Largest payment amount setting. }
+                currency: { type: string, enum: [usd, eur, gbp, cad, aud, chf, sek, nok, dkk] }
+                customer_id: { type: string, pattern: "^cus_[A-Za-z0-9]{8,64}$" }
+      responses:
+        "201":
+          description: Payment intent created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, pattern: "^pi_[A-Za-z0-9]{8,64}$" }
+                  status: { type: string }
+                  amount: { type: integer }
+                  currency: { type: string }
+                  livemode: { type: boolean }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /subscriptions/{subscription_id}/cancel:
+    post:
+      operationId: subscriptions_cancel
+      x-k9o-method: "subscriptions.cancel"
+      summary: Cancel a subscription now
+      description: |
+        One Stripe call, `DELETE /v1/subscriptions/{id}`. Cancellation is immediate and cannot be undone here. No body is
+        read and no `Idempotency-Key` is sent: a DELETE is repeatable. Refused with 403 K9O_FEATURE_DISABLED until the
+        install turns on Payment calls.
+      tags: [payments]
+      parameters:
+        - name: subscription_id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^sub_[A-Za-z0-9]{8,64}$" }
+      responses:
+        "200":
+          description: Subscription canceled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  status: { type: string }
+                  canceled_at: { type: string, format: date-time }
+                  livemode: { type: boolean }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+components:
+  schemas:
+
+    IdempotencyKey:
+      type: string
+      pattern: "^[A-Za-z0-9._:-]{16,64}$"
+      description: Chosen by the caller and repeated unchanged to retry. Sent to Stripe as the Idempotency-Key header. Never generated or stored here.
+
+
+    K9oErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            context: { type: object, additionalProperties: true }
+
+    SyncState:
+      type: object
+      description: Sync state of one Stripe account (`direct` for the platform's own), as the Console dashboard reads it.
+      required: [stripe_user_id, livemode, lag_events, customer_count, active_subscription_count, open_invoice_count, dispute_count, refund_count_24h, payout_state_pending, per_event_type]
+      properties:
+        stripe_user_id: { type: string }
+        livemode: { type: boolean }
+        last_sync_started_at: { type: integer, format: int64 }
+        last_sync_completed_at: { type: integer, format: int64 }
+        lag_events: { type: integer }
+        customer_count: { type: integer }
+        active_subscription_count: { type: integer }
+        open_invoice_count: { type: integer }
+        dispute_count: { type: integer }
+        refund_count_24h: { type: integer }
+        payout_state_pending: { type: integer }
+        backfill_status:
+          type: string
+          enum: [idle, queued, running, completed, failed]
+        per_event_type:
+          type: array
+          items:
+            type: object
+            required: [event_type, events_consumed]
+            properties:
+              event_type: { type: string }
+              events_consumed: { type: integer }
+              last_event_at: { type: integer, format: int64 }
